@@ -31,7 +31,8 @@ ROOT = Path(__file__).resolve().parents[2]
 IS_WINDOWS = os.name == "nt"
 ENGINE_EXE = "basalt.exe" if IS_WINDOWS else "basalt"
 HF_REPOS = ([os.environ["BASALT_HF_REPO"]] if os.environ.get("BASALT_HF_REPO")
-            else ["jesdga/Qwen3.8-Flash-Next-Basalt", "jesdga/DeepSeek-V4.1-Flash-1017-Basalt"])
+            else ["jesdga/Qwen4-35B-A3B-Basalt", "jesdga/Qwen3.8-Flash-Next-Basalt",
+                  "jesdga/DeepSeek-V4.1-Flash-1017-Basalt"])
 FEED = os.environ.get("BASALT_FEED", "https://github.com/cfelicio/basalt/releases/latest/download")
 SERVER_MODULES = ["numpy", "regex", "jinja2", "yaml", "tqdm", "PIL", "psutil", "markupsafe"]
 NEED_COMPUTE = (12, 0)          # the architecture the engine is compiled for: Blackwell, sm_120
@@ -434,24 +435,37 @@ def choose_model(root: Path, args, plan: bool, ask) -> Path | None:
     return None
 
 
+OBSOLETE_ENGINE_KEYS = frozenset({
+    "diag-staging-pinned-only",
+    "diag-pcie-stage-share",
+    "diag-pcie-scratch",
+    "parallel",
+})
+
+
 def is_deepseek(model: Path | None) -> bool:
     return model is not None and "deepseek" in model.name.lower()
 
 
+def is_qwen4exp(model: Path | None) -> bool:
+    if model is None:
+        return True
+    name = model.name.lower()
+    return "qwen3.8-fn" in name or "flash-next" in name or "qwen4-35b-a3b" in name or "qwen4exp" in name
+
+
 def engine_defaults(model: Path | None) -> dict:
-    """Suggested values for the config's engine block, per model family (docs/models/index.md): Flash-Next
-    tunes the KV cache and expert residency; DeepSeek-V4.1-Flash is fp16-KV-only and has no residency or
-    relaxed-drafting flags, so it gets the expert-slot cap and the engine's own defaults."""
+    """Suggested values for the config's engine block, per model family (docs/models/index.md)."""
     if is_deepseek(model):
-        return {"expert-cache": "auto"}
-    return {
-        "expert-cache": "auto",
-        "prefill": "auto",
-        "kv": "int8",
-        "resident-experts": True,
-        "diag-staging-pinned-only": True,
-        "diag-pcie-stage-share": 50,
-    }
+        return {"expert-cache": "auto", "kv": "fp8"}
+    if is_qwen4exp(model):
+        return {
+            "expert-cache": "auto",
+            "prefill": "auto",
+            "kv": "int8",
+            "resident-experts": True,
+        }
+    return {"expert-cache": "auto"}
 
 
 def read_config(root: Path) -> dict:
@@ -514,8 +528,21 @@ def merge_config(cfg: dict, root: Path, model: Path | None, gpu: str, port: int,
             entries[0]["vision"] = "dynamic"
     if gpu and entries:
         entries[0]["gpu"] = gpu
+        if ("," in gpu or gpu.strip().lower() == "all") and "gpu-mode" not in entries[0]:
+            entries[0]["gpu-mode"] = "peer"
     if port:
         server["port"] = port
+    removed = [k for k in list(engine) if k.strip().lower().replace("_", "-") in OBSOLETE_ENGINE_KEYS]
+    for k in removed:
+        engine.pop(k, None)
+    for entry in entries:
+        for k in list(entry):
+            if k.strip().lower().replace("_", "-") in OBSOLETE_ENGINE_KEYS:
+                entry.pop(k, None)
+                if k not in removed:
+                    removed.append(k)
+    if removed:
+        say("config", "dropped removed flags from existing config: " + ", ".join(removed))
     for k, v in engine_defaults.items():
         engine.setdefault(k, v)
     cfg["models"] = entries
@@ -633,21 +660,34 @@ def main() -> int:
     if not server_ready() and not plan:
         return 2
 
-    # 4. the model
-    model = choose_model(ROOT, args, plan, ask)
-
-    # 5. the settings
-    gpu = pick_cards(cards, args, interactive, ask)
-    port = args.port or int((read_config(ROOT).get("server") or {}).get("port") or 8080)
-    if is_deepseek(model):
-        say("model", "DeepSeek-V4.1-Flash: fp16 KV only (no --kv), no residency flags; DSpark drafting is on by default")
-    defaults = engine_defaults(model)
-    existing, note, replaced = to_v2(read_config(ROOT))
-    if note:
-        say("config", note)
-    cfg = merge_config(existing, ROOT, model, gpu, port, defaults)
-    cfg_file = Path(args.config) if args.config else (ROOT / "basalt_config.json")
-    if not args.config:
+    # 4 & 5. the model and settings (skipped when --config points at an existing file)
+    model: Path | None = None
+    if args.config:
+        cfg_file = Path(args.config)
+        if not cfg_file.is_file():
+            say("config", f"{cfg_file}: no such file")
+            return 2
+        say("config", f"using {cfg_file}")
+        try:
+            cfg_data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            cfg_data = {}
+        port = args.port or int((cfg_data.get("server") or {}).get("port") or 8080)
+        models_list = cfg_data.get("models") or []
+        if models_list and isinstance(models_list[0], dict) and models_list[0].get("model"):
+            model = (cfg_file.resolve().parent / str(models_list[0]["model"]))
+    else:
+        model = choose_model(ROOT, args, plan, ask)
+        gpu = pick_cards(cards, args, interactive, ask)
+        port = args.port or int((read_config(ROOT).get("server") or {}).get("port") or 8080)
+        if is_deepseek(model):
+            say("model", "DeepSeek-V4.1-Flash: fp8 KV default, DSpark drafting on by default")
+        defaults = engine_defaults(model)
+        existing, note, replaced = to_v2(read_config(ROOT))
+        if note:
+            say("config", note)
+        cfg = merge_config(existing, ROOT, model, gpu, port, defaults)
+        cfg_file = ROOT / "basalt_config.json"
         if plan:
             say("config", "would write basalt_config.json: " + json.dumps(cfg, ensure_ascii=False))
         else:
@@ -660,6 +700,8 @@ def main() -> int:
     # 6. serve
     engine_shown = engine or ROOT / "bin" / ENGINE_EXE
     cmd = [str(engine_shown), "serve", "--config", str(cfg_file)]
+    if venv.is_file():
+        cmd += ["--python", str(venv)]
     print()
     if model:
         print("  The engine places the experts in VRAM, in the peer card and in RAM at start, and prints what it did.")
