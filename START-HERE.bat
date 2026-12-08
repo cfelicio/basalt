@@ -13,14 +13,14 @@ title Basalt
 cd /d "%~dp0"
 
 rem The private environment this folder made: reuse it if it is Python 3.12+ (required since Basalt 0.7.0).
-if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 12) and sys.maxsize > 2**32 else 1)" >nul 2>nul
-    if not errorlevel 1 goto run
-    echo.
-    echo  Existing .venv is older than Python 3.12 (Basalt 0.7.0+ requires Python 3.12+). Rebuilding .venv ...
-    rmdir /s /q ".venv"
-)
+if not exist ".venv\Scripts\python.exe" goto checkpy
+".venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3, 12) and sys.maxsize > 2**32 else 1)" >nul 2>nul
+if not errorlevel 1 goto run
+echo.
+echo  Existing .venv is older than Python 3.12 ^(Basalt 0.7.0+ requires Python 3.12+^). Rebuilding .venv ...
+rmdir /s /q ".venv"
 
+:checkpy
 call :findpy
 if defined PY goto venv
 echo.
