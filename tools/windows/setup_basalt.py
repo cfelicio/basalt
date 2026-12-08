@@ -761,7 +761,14 @@ def main() -> int:
     print()
     print(f"  serving: http://127.0.0.1:{port}  (OpenAI- and Anthropic-compatible API, and a web page)")
     print("  Ctrl+C in this window stops the server. The first load reads the whole pack: minutes, not seconds.")
-    return subprocess.call(cmd, cwd=str(ROOT))
+    rc = subprocess.call(cmd, cwd=str(ROOT))
+    if rc in (3221225781, -1073741515):  # 0xC0000135 STATUS_DLL_NOT_FOUND
+        say("engine", "basalt.exe failed to start (0xC0000135: missing DLL)")
+        fix("copy cudart64_13.dll, cublas64_13.dll and cublasLt64_13.dll into bin\\ (from your previous Basalt "
+            "release or CUDA 13 toolkit), or use the self-contained zip from your release-windows build")
+    elif rc != 0:
+        say("engine", f"basalt.exe exited with code {rc}")
+    return rc
 
 
 if __name__ == "__main__":

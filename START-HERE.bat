@@ -53,7 +53,7 @@ exit /b 1
 
 :run
 ".venv\Scripts\python.exe" tools\windows\setup_basalt.py %*
-if errorlevel 1 pause
+if not "%ERRORLEVEL%"=="0" pause
 exit /b
 
 :findpy
