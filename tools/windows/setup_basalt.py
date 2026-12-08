@@ -15,6 +15,7 @@ only, because it runs before the server's dependencies are installed.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
@@ -30,9 +31,43 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 IS_WINDOWS = os.name == "nt"
 ENGINE_EXE = "basalt.exe" if IS_WINDOWS else "basalt"
-HF_REPOS = ([os.environ["BASALT_HF_REPO"]] if os.environ.get("BASALT_HF_REPO")
-            else ["jesdga/Qwen4-35B-A3B-Basalt", "jesdga/Qwen3.8-Flash-Next-Basalt",
-                  "jesdga/DeepSeek-V4.1-Flash-1017-Basalt"])
+FALLBACK_HF_REPOS = [
+    "jesdga/Qwen4-35B-A3B-Basalt",
+    "jesdga/Qwen3.8-Flash-Next-Basalt",
+    "jesdga/DeepSeek-V4.1-Flash-1017-Basalt",
+    "jesdga/Qwen3.8-27B-Basalt",
+    "jesdga/Qwen3.6-35B-A3B-Basalt",
+    "jesdga/Hy4-flash-Basalt",
+    "jesdga/Inkling-2-Mini-Basalt",
+    "florian862-art/ERNIE-5.5-Flash-Preview-Basalt",
+    "jesdga/Gemma-4-Basalt",
+]
+
+
+def load_hf_repos(root: Path) -> list[str]:
+    """Published pack repos: BASALT_HF_REPO if set, else docs/models/models.json, else FALLBACK_HF_REPOS."""
+    if os.environ.get("BASALT_HF_REPO"):
+        return [os.environ["BASALT_HF_REPO"]]
+    catalog = root / "docs" / "models" / "models.json"
+    if catalog.is_file():
+        try:
+            data = json.loads(catalog.read_text(encoding="utf-8"))
+            repos: list[str] = []
+            for m in data.get("models") or []:
+                pack = (m.get("pack") or "").strip()
+                prefix = "https://huggingface.co/"
+                if pack.startswith(prefix):
+                    repo = pack[len(prefix):].strip("/")
+                    if repo and repo not in repos:
+                        repos.append(repo)
+            if repos:
+                return repos
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+    return list(FALLBACK_HF_REPOS)
+
+
+HF_REPOS = load_hf_repos(ROOT)
 FEED = os.environ.get("BASALT_FEED", "https://github.com/cfelicio/basalt/releases/latest/download")
 SERVER_MODULES = ["numpy", "regex", "jinja2", "yaml", "tqdm", "PIL", "psutil", "markupsafe"]
 NEED_COMPUTE = (12, 0)          # the architecture the engine is compiled for: Blackwell, sm_120
@@ -109,16 +144,22 @@ def fetch(url: str, timeout: int = 30) -> bytes:
 
 def hf_packs() -> tuple[list[tuple[str, str, int]], list[str]]:
     """The packs of every listing repo, smallest first, as (repo, path, bytes), and the repos not reachable."""
-    packs: list[tuple[str, str, int]] = []
-    dead: list[str] = []
-    for repo in HF_REPOS:
+    def fetch_one(repo: str) -> tuple[list[tuple[str, str, int]], str | None]:
         try:
             entries = json.loads(fetch(f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true")
                                  .decode("utf-8", "replace"))
         except Exception as e:
-            dead.append(f"{repo} ({type(e).__name__})")
-            continue
-        packs.extend((repo, path, size) for path, size in parse_hf_tree(entries))
+            return [], f"{repo} ({type(e).__name__})"
+        return [(repo, path, size) for path, size in parse_hf_tree(entries)], None
+
+    packs: list[tuple[str, str, int]] = []
+    dead: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(HF_REPOS)))) as ex:
+        for repo_packs, err in ex.map(fetch_one, HF_REPOS):
+            if err:
+                dead.append(err)
+            else:
+                packs.extend(repo_packs)
     return sorted(packs, key=lambda p: p[2]), dead
 
 
