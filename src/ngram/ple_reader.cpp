@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -38,6 +39,9 @@ namespace {
 constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
+constexpr int kWorkerPollMs = 50;                   // longest the I/O worker blocks in the port before it re-checks its queue
+constexpr double kCollectNudgeUs = 3e6;             // a ticket this long incomplete: wake the worker and log the reader's state
+constexpr double kCollectGiveUpUs = 30e6;           // ... and this long: fail the read (an error) instead of freezing the host
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
@@ -355,7 +359,9 @@ struct PleReader::Impl {
             }
             if (!busy()) { signal_done(); continue; }
             // Block in the port WITHOUT the lock, so `issue` can queue work; `issue` wakes us with a packet.
-            int timeout = -1;
+            // Bounded, never INFINITE: a wake or completion packet that goes missing (seen as a permanent stall on
+            // native Windows) then costs one poll interval, because the loop re-reads `queue` and the slots each lap.
+            int timeout = kWorkerPollMs;
             double nap_us = 0.0;
             if (!delayed.empty()) {
                 const double now = now_us();
@@ -374,7 +380,7 @@ struct PleReader::Impl {
             if (n == 0 && nap_us > 0.0)
                 std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(50, (int64_t) nap_us)));
             lk.lock();
-            if (n < 0 || (timeout < 0 && n == 0)) {
+            if (n < 0) {
                 if (error.empty()) error = "PleReader: I/O wait ended with reads in flight";
                 cancel_queued();
                 for (uint32_t s = 0; s < max_inflight; ++s) {
@@ -694,7 +700,36 @@ bool PleReader::collect(Ticket t, std::string& err) {
             while (m.done_gen.load(std::memory_order_acquire) == gen && now_us() - start < COLLECT_SPIN_US) spin();
             lk.lock();
         }
-        m.cv_done.wait(lk, done);
+        // Bounded: an unbounded wait here left the host thread silent (no stage, no timer) for as long as the watchdog
+        // allowed. After kCollectNudgeUs the worker is woken and the reader's state is logged once; after
+        // kCollectGiveUpUs the read fails with that state in its message.
+        bool nudged = false;
+        while (!m.cv_done.wait_for(lk, std::chrono::milliseconds(250), done)) {
+            const double waited = now_us() - start;
+            if (waited < kCollectNudgeUs) continue;
+            const auto cur = m.tickets.find(t.id);
+            char state[320];
+            std::snprintf(state, sizeof state,
+                          "ticket %llu waited %.1f s: pending %u, queued %zu, free slots %zu of %u, delayed %zu, error '%s'",
+                          (unsigned long long) t.id, waited / 1e6, cur == m.tickets.end() ? 0u : (unsigned) cur->second.pending,
+                          m.queue.size(), m.free_slots.size(), m.max_inflight, m.delayed.size(), m.error.c_str());
+            if (!nudged) {
+                nudged = true;
+                basalt::log::warn("basalt ple", "table read is slow, waking the I/O worker: %s", state);
+                lk.unlock();
+                m.cv_work.notify_all();
+                m.file.wake();
+                lk.lock();
+            }
+            if (waited >= kCollectGiveUpUs) {
+                err = std::string("PleReader: table read never completed: ") + state;
+                basalt::log::error("basalt ple", "%s", err.c_str());
+                m.cancel_queued();
+                if (m.error.empty()) m.error = err;
+                m.tickets.erase(t.id);
+                return false;
+            }
+        }
     }
     it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
