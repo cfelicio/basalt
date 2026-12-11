@@ -1,4 +1,4 @@
-﻿name: release-windows
+name: release-windows
 
 # The Windows binaries: a Release build for compute capability 12.0, packaged with the CUDA and MSVC runtime
 # libraries so a graphics driver is all a user has to install, and the folder that START-HERE.bat runs in.
